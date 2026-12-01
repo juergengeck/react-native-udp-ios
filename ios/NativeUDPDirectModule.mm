@@ -179,6 +179,9 @@ RCT_EXPORT_MODULE()
 - (void)invalidate {
     NSLog(@"[NativeUDPDirectModule] invalidate called - JS context is being destroyed");
 
+    // Detach JSI callbacks before closing sockets so close events cannot call into a tearing-down runtime
+    UDPDirectJSI::invalidate();
+
     // Clean up all sockets synchronously to prevent crashes on reload
     if (_socketManager) {
         // Use the synchronous version to ensure complete cleanup before JS reload

@@ -14,6 +14,7 @@ namespace react {
 class UDPDirectJSI {
 public:
     static void install(jsi::Runtime& runtime, void* socketManager, std::shared_ptr<CallInvoker> jsInvoker);
+    static void invalidate();
     
 private:
     // Core JSI functions

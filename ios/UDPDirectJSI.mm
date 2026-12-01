@@ -2,6 +2,7 @@
 #import "UDPSocketManager.h"
 #import <React/RCTLog.h>
 #import <jsi/jsi.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -11,10 +12,29 @@ namespace react {
 
 using namespace facebook::jsi;
 
-// Global weak references
+// Global references synchronized across socket delegate queue and JS thread
+static std::mutex g_stateMutex;
 static void* g_socketManager = nullptr;
 static std::weak_ptr<CallInvoker> g_jsInvoker;
-static Runtime* g_runtime = nullptr;  // Store runtime pointer for async callbacks
+static std::atomic<uint64_t> g_runtimeGeneration{0};
+
+// JS-thread-only handler storage: never captured or destroyed on background queues
+static std::shared_ptr<Function> g_onMessage;
+static std::shared_ptr<Function> g_onError;
+static std::shared_ptr<Function> g_onClose;
+
+static std::string safeNSStringToUtf8(NSString* _Nullable str) {
+    if (!str) {
+        return std::string();
+    }
+    const char* utf8 = [str UTF8String];
+    return utf8 ? std::string(utf8) : std::string();
+}
+
+static std::shared_ptr<CallInvoker> lockJsInvoker() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    return g_jsInvoker.lock();
+}
 
 // MutableBuffer implementation for NSData
 class NSDataBuffer : public MutableBuffer {
@@ -38,10 +58,17 @@ private:
 void UDPDirectJSI::install(Runtime& runtime, void* socketManager, std::shared_ptr<CallInvoker> jsInvoker) {
     NSLog(@"[UDPDirectJSI] Installing JSI bindings with CallInvoker");
 
-    // Store references
-    g_socketManager = socketManager;
-    g_jsInvoker = jsInvoker;
-    g_runtime = &runtime;  // Store runtime pointer for async callbacks
+    // Bump generation and reset JS-thread handlers before installing
+    g_runtimeGeneration.fetch_add(1, std::memory_order_acq_rel);
+    g_onMessage.reset();
+    g_onError.reset();
+    g_onClose.reset();
+
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        g_socketManager = socketManager;
+        g_jsInvoker = jsInvoker;
+    }
     
     // Install udpSendDirect function
     auto udpSendDirectFunc = Function::createFromHostFunction(
@@ -97,7 +124,39 @@ void UDPDirectJSI::install(Runtime& runtime, void* socketManager, std::shared_pt
     NSLog(@"[UDPDirectJSI] JSI bindings installed successfully");
 }
 
+void UDPDirectJSI::invalidate() {
+    const uint64_t nextGen = g_runtimeGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    void* managerPtr = nullptr;
+    std::shared_ptr<CallInvoker> invoker;
+
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        managerPtr = g_socketManager;
+        g_socketManager = nullptr;
+        invoker = g_jsInvoker.lock();
+        g_jsInvoker.reset();
+    }
+
+    if (managerPtr) {
+        UDPSocketManager *manager = (__bridge UDPSocketManager *)managerPtr;
+        manager.onDataReceived = nil;
+        manager.onSendFailure = nil;
+        manager.onSocketClosed = nil;
+    }
+
+    if (invoker) {
+        invoker->invokeAsync([nextGen](Runtime&) {
+            if (g_runtimeGeneration.load(std::memory_order_acquire) == nextGen) {
+                g_onMessage.reset();
+                g_onError.reset();
+                g_onClose.reset();
+            }
+        });
+    }
+}
+
 void* UDPDirectJSI::getSocketManager(Runtime& runtime) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
     if (!g_socketManager) {
         throw JSError(runtime, "UDP socket manager not initialized");
     }
@@ -347,90 +406,113 @@ Value UDPDirectJSI::setEventHandler(
             }
         }
         
-        // Set up native callbacks that invoke JSI functions
+        // Store handlers on the JS thread only; background ObjC blocks never own jsi::Function
+        const uint64_t generation = g_runtimeGeneration.load(std::memory_order_acquire);
+        g_onMessage = onMessage;
+        g_onError = onError;
+        g_onClose = onClose;
+
+        // Set up native callbacks that dispatch onto the JS thread via CallInvoker
         UDPSocketManager *manager = (__bridge UDPSocketManager *)getSocketManager(runtime);
-        
+
         if (onMessage) {
-            // Capture the handler
-            auto messageHandler = onMessage;
-            
             manager.onDataReceived = ^(NSNumber* sockId, NSData* data, NSString* host, uint16_t port, NSNumber* bufferId) {
-                // Capture the data we need
-                std::string socketIdStr = [[sockId stringValue] UTF8String];
-                std::string hostStr = [host UTF8String];
+                std::string sockStr = safeNSStringToUtf8([sockId stringValue]);
+                std::string hostStr = safeNSStringToUtf8(host);
                 uint16_t portNum = port;
-                
-                // Create a mutable copy for the buffer
-                NSMutableData *mutableData = [data mutableCopy];
-                
-                // Get the JS invoker
-                auto jsInvoker = g_jsInvoker.lock();
+                NSMutableData *mutableData = data ? [data mutableCopy] : [NSMutableData data];
+
+                auto jsInvoker = lockJsInvoker();
                 if (!jsInvoker) {
-                    NSLog(@"[UDPDirectJSI] JS invoker no longer available");
                     return;
                 }
-                
-                // Use the JS invoker to run on the JS thread
-                // IMPORTANT: Use g_runtime (global pointer) instead of &runtime (dangling reference)
-                jsInvoker->invokeAsync([messageHandler, socketIdStr, hostStr, portNum, mutableData]() {
+
+                jsInvoker->invokeAsync([generation, sockStr, hostStr, portNum, mutableData](Runtime& rt) {
                     try {
-                        if (!g_runtime) {
-                            NSLog(@"[UDPDirectJSI] Runtime no longer available");
+                        if (g_runtimeGeneration.load(std::memory_order_acquire) != generation || !g_onMessage) {
                             return;
                         }
-                        Runtime& rt = *g_runtime;
 
-                        // Create a MutableBuffer that wraps NSData
                         auto buffer = std::make_shared<NSDataBuffer>(mutableData);
-
-                        // Create ArrayBuffer from the MutableBuffer
                         auto arrayBuffer = ArrayBuffer(rt, buffer);
 
-                        // Create event object
                         auto event = Object(rt);
-                        event.setProperty(rt, "socketId", String::createFromUtf8(rt, socketIdStr));
+                        event.setProperty(rt, "socketId", String::createFromUtf8(rt, sockStr));
                         event.setProperty(rt, "data", std::move(arrayBuffer));
                         event.setProperty(rt, "address", String::createFromUtf8(rt, hostStr));
                         event.setProperty(rt, "port", Value((double)portNum));
 
-                        // Call handler
-                        messageHandler->call(rt, event);
-
-                        NSLog(@"[UDPDirectJSI] Zero-copy message delivered: %zu bytes from %s:%d",
-                              mutableData.length, hostStr.c_str(), portNum);
-
-                        // The buffer will be automatically released when the ArrayBuffer is GC'd
+                        g_onMessage->call(rt, event);
                     } catch (const std::exception& e) {
                         NSLog(@"[UDPDirectJSI] Error in message handler: %s", e.what());
                     }
                 });
             };
+        } else {
+            manager.onDataReceived = nil;
         }
-        
+
         if (onError) {
             manager.onSendFailure = ^(NSNumber* sockId, long tag, NSError* error) {
-                if (!g_runtime) return;
-                Runtime& rt = *g_runtime;
-                auto event = Object(rt);
-                event.setProperty(rt, "socketId", String::createFromUtf8(rt, [[sockId stringValue] UTF8String]));
-                event.setProperty(rt, "error", String::createFromUtf8(rt, [[error localizedDescription] UTF8String]));
+                std::string sockStr = safeNSStringToUtf8([sockId stringValue]);
+                std::string errorStr = safeNSStringToUtf8([error localizedDescription]);
 
-                onError->call(rt, event);
+                auto jsInvoker = lockJsInvoker();
+                if (!jsInvoker) {
+                    return;
+                }
+
+                jsInvoker->invokeAsync([generation, sockStr, errorStr](Runtime& rt) {
+                    try {
+                        if (g_runtimeGeneration.load(std::memory_order_acquire) != generation || !g_onError) {
+                            return;
+                        }
+
+                        auto event = Object(rt);
+                        event.setProperty(rt, "socketId", String::createFromUtf8(rt, sockStr));
+                        event.setProperty(rt, "error", String::createFromUtf8(rt, errorStr));
+
+                        g_onError->call(rt, event);
+                    } catch (const std::exception& e) {
+                        NSLog(@"[UDPDirectJSI] Error in error handler: %s", e.what());
+                    }
+                });
             };
+        } else {
+            manager.onSendFailure = nil;
         }
 
         if (onClose) {
             manager.onSocketClosed = ^(NSNumber* sockId, NSError* _Nullable error) {
-                if (!g_runtime) return;
-                Runtime& rt = *g_runtime;
-                auto event = Object(rt);
-                event.setProperty(rt, "socketId", String::createFromUtf8(rt, [[sockId stringValue] UTF8String]));
-                if (error) {
-                    event.setProperty(rt, "error", String::createFromUtf8(rt, [[error localizedDescription] UTF8String]));
+                std::string sockStr = safeNSStringToUtf8([sockId stringValue]);
+                bool hasError = (error != nil);
+                std::string errorStr = hasError ? safeNSStringToUtf8([error localizedDescription]) : std::string();
+
+                auto jsInvoker = lockJsInvoker();
+                if (!jsInvoker) {
+                    return;
                 }
 
-                onClose->call(rt, event);
+                jsInvoker->invokeAsync([generation, sockStr, hasError, errorStr](Runtime& rt) {
+                    try {
+                        if (g_runtimeGeneration.load(std::memory_order_acquire) != generation || !g_onClose) {
+                            return;
+                        }
+
+                        auto event = Object(rt);
+                        event.setProperty(rt, "socketId", String::createFromUtf8(rt, sockStr));
+                        if (hasError) {
+                            event.setProperty(rt, "error", String::createFromUtf8(rt, errorStr));
+                        }
+
+                        g_onClose->call(rt, event);
+                    } catch (const std::exception& e) {
+                        NSLog(@"[UDPDirectJSI] Error in close handler: %s", e.what());
+                    }
+                });
             };
+        } else {
+            manager.onSocketClosed = nil;
         }
         
         // Start receiving
